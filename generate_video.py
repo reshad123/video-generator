@@ -95,29 +95,98 @@ async def _synthesize(text: str, voice: str, out_mp3: Path):
 def synthesize_narration(text: str, voice: str, out_mp3: Path):
     asyncio.run(_synthesize(text, voice, out_mp3))
 
-
 def fetch_image(prompt: str, out_path: Path, width=CANVAS_W, height=CANVAS_H, retries=4):
-    seed = random.randint(1, 999_999)
+    import base64
+
     styled_prompt = f"{prompt}{ANIME_STYLE_SUFFIX}"
-    url = (f"{POLLINATIONS_BASE}/{quote(styled_prompt)}?width={width}&height={height}"
-           f"&seed={seed}&nologo=true&model=flux-anime")
-    fallback_url = (f"{POLLINATIONS_BASE}/{quote(styled_prompt)}?width={width}&height={height}"
-                     f"&seed={seed}&nologo=true")
-    last_err = None
+
+    url = "https://aihorde.net/api/v2/generate/async"
+    headers = {
+        "apikey": "0000000000",
+        "Client-Agent": "RobloxVideoGenerator:1.0"
+    }
+
+    data = {
+        "prompt": styled_prompt,
+        "params": {
+            "width": 1024,
+            "height": 576,
+            "steps": 20,
+            "n": 1,
+            "cfg_scale": 7.5,
+            "sampler_name": "k_euler",
+            "karras": True
+        },
+        "nsfw": False,
+        "censor_nsfw": True,
+        "trusted_workers": True,
+        "r2": False
+    }
+
     for attempt in range(1, retries + 1):
         try:
-            try_url = url if attempt <= retries - 1 else fallback_url
-            resp = requests.get(try_url, timeout=120)
-            resp.raise_for_status()
-            out_path.write_bytes(resp.content)
+            print("  [image] sending request to AI Horde...")
+
+            response = requests.post(
+                url, headers=headers, json=data, timeout=60
+            )
+            response.raise_for_status()
+
+            job_id = response.json()["id"]
+            print(f"  [image] job submitted: {job_id}")
+
+            deadline = time.time() + 1800
+
+            while time.time() < deadline:
+                check = requests.get(
+                    f"https://aihorde.net/api/v2/generate/check/{job_id}",
+                    headers=headers,
+                    timeout=30
+                )
+                check.raise_for_status()
+                status = check.json()
+
+                if status.get("faulted"):
+                    raise RuntimeError("AI Horde could not complete the image.")
+
+                if status.get("done") or status.get("finished"):
+                    break
+
+                print("  [image] waiting for a volunteer GPU...")
+                time.sleep(10)
+            else:
+                raise TimeoutError("AI Horde took too long.")
+
+            result = requests.get(
+                f"https://aihorde.net/api/v2/generate/status/{job_id}",
+                headers=headers,
+                timeout=60
+            )
+            result.raise_for_status()
+
+            generations = result.json().get("generations", [])
+            if not generations:
+                raise RuntimeError("No image was returned.")
+
+            image_data = generations[0]["img"]
+            if image_data.startswith("data:"):
+                image_data = image_data.split(",", 1)[1]
+
+            image_bytes = base64.b64decode(image_data)
+            out_path.write_bytes(image_bytes)
+
             if out_path.stat().st_size > 5000:
+                print("  [image] image successfully saved!")
                 return
-            last_err = "image response too small"
-        except Exception as e:  # noqa: BLE001
-            last_err = str(e)
-        print(f"  [image] attempt {attempt} failed ({last_err}), retrying...")
-        time.sleep(3 * attempt)
-    raise RuntimeError(f"Failed to fetch image for prompt {prompt!r}: {last_err}")
+
+            raise RuntimeError("Downloaded image was too small.")
+
+        except Exception as e:
+            print(f"  [image] attempt {attempt} failed: {e}")
+            if attempt < retries:
+                time.sleep(15)
+
+    raise RuntimeError("AI Horde could not generate the image.")
 
 
 def run(cmd, **kwargs):
